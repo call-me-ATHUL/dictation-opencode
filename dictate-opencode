@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Dictate in a terminal -> text lands as the OpenCode input prompt.
+
+Open any new terminal on this machine, run:
+
+    dictate-opencode
+
+Speak, press Enter to stop recording, press Enter again to launch
+OpenCode with your words pre-filled in its input prompt
+(`opencode --prompt "<text>"`, editable before you send it).
+
+Modes:
+  dictate-opencode              push-to-talk dictation -> prefill TUI prompt
+  dictate-opencode --run        push-to-talk dictation -> `opencode run "<text>"`
+  dictate-opencode --watch      automatically detect each new Superwhisper
+                                dictation and forward it (with --run it loops)
+  dictate-opencode --type       type/paste the prompt instead of speaking
+  dictate-opencode --text "hi"  skip dictation, use this text (scripts/tests)
+
+Dictation engine: Superwhisper (already installed), via its CLI:
+`superwhisper start|stop`, `superwhisper history list`.
+No third-party Python packages needed (stdlib only).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def opencode_bin() -> str:
+    """Prefer the ~/.local/bin wrapper: it sets the right XDG_* / TMPDIR."""
+    wrapped = Path.home() / ".local" / "bin" / "opencode"
+    if wrapped.is_file() and os.access(wrapped, os.X_OK):
+        return str(wrapped)
+    found = shutil.which("opencode")
+    if not found:
+        sys.exit("error: opencode not found (expected ~/.local/bin/opencode)")
+    return found
+
+
+def superwhisper_bin() -> str:
+    found = shutil.which("superwhisper")
+    if not found:
+        sys.exit("error: superwhisper not found on PATH")
+    return found
+
+
+# ---------------------------------------------------------------- history --
+def history_items(limit: int = 5) -> list[dict]:
+    """Newest Superwhisper dictations, raw JSON items from `history list`."""
+    out = subprocess.run(
+        [superwhisper_bin(), "history", "list", "--limit", str(limit)],
+        capture_output=True, text=True, timeout=15,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"superwhisper history failed: {out.stderr.strip()}")
+    data = json.loads(out.stdout)
+    return data.get("items", []) if isinstance(data, dict) else []
+
+
+def item_text(item: dict) -> str:
+    meta = item.get("metadata") or {}
+    for key in ("result", "llmResult", "rawResult"):
+        text = (meta.get(key) or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def item_ts(item: dict) -> int:
+    try:
+        return int(item.get("timestamp") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def latest_ts(items: list[dict]) -> int:
+    return max((item_ts(i) for i in items), default=0)
+
+
+def wait_for_new_dictation(before_ts: int, timeout: float,
+                           poll: float = 0.5) -> str | None:
+    """Poll history until an entry newer than before_ts appears."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            for item in history_items(limit=5):
+                if item_ts(item) > before_ts:
+                    text = item_text(item)
+                    if text:
+                        return text
+        except Exception as exc:  # keep polling; surface if it never lands
+            print(f"  (waiting for dictation… {exc})", file=sys.stderr)
+        time.sleep(poll)
+    return None
+
+
+# -------------------------------------------------------------- recording --
+def sw_start(device: str | None) -> None:
+    argv = [superwhisper_bin(), "start"]
+    if device:
+        argv += ["--device", device]
+    res = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    if res.returncode != 0:  # older builds: `record` toggles directly
+        subprocess.run([superwhisper_bin(), "record"],
+                       capture_output=True, text=True, timeout=15)
+
+
+def sw_stop_or_cancel(cancel: bool = False) -> None:
+    cmd = "cancel" if cancel else "stop"
+    subprocess.run([superwhisper_bin(), cmd],
+                   capture_output=True, text=True, timeout=15)
+
+
+def dictate_once(device: str | None, timeout: float) -> str | None:
+    before = latest_ts(history_items(limit=1))
+    sw_start(device)
+    print("● Recording — speak now, then press Enter to stop (Ctrl-C cancels)…")
+    try:
+        input()
+    except (KeyboardInterrupt, EOFError):
+        sw_stop_or_cancel(cancel=True)
+        print("\nCancelled.")
+        return None
+    sw_stop_or_cancel()
+    print("Transcribing…")
+    text = wait_for_new_dictation(before, timeout)
+    if not text:
+        print("error: no new dictation appeared in Superwhisper history "
+              f"within {timeout:.0f}s. Is the mic/model ready? "
+              "Try `superwhisper status`, or use --type.", file=sys.stderr)
+    return text
+
+
+def type_text() -> str | None:
+    print("Type/paste your prompt. End with a blank line (or Ctrl-D).")
+    lines: list[str] = []
+    try:
+        while True:
+            line = input()
+            if not line.strip() and lines:
+                break
+            lines.append(line)
+    except EOFError:
+        pass
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        return None
+    text = "\n".join(lines).strip()
+    return text or None
+
+
+# ----------------------------------------------------------------- review --
+def edit_in_editor(text: str) -> str:
+    editor = os.environ.get("EDITOR", "nano")
+    with tempfile.NamedTemporaryFile("w+", suffix=".txt", delete=False) as f:
+        f.write(text + "\n")
+        path = f.name
+    try:
+        subprocess.run(editor.split() + [path], check=False)
+        return Path(path).read_text().strip()
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+def review(text: str, no_edit: bool, redictate) -> str | None:
+    """Show the transcript; Enter launches, e=edit, r=redo, q=quit."""
+    while True:
+        print(f"\nDictated:\n  {text}")
+        if no_edit:
+            return text
+        try:
+            choice = input("[Enter]=send to OpenCode  e=edit  r=re-dictate  q=quit: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            return None
+        if choice == "":
+            return text
+        if choice == "q":
+            return None
+        if choice == "e":
+            text = edit_in_editor(text) or text
+        elif choice == "r":
+            new = redictate()
+            if not new:
+                return None
+            text = new
+        else:
+            print("  (Enter / e / r / q)")
+
+
+# ----------------------------------------------------------------- launch --
+def build_opencode_argv(args: argparse.Namespace, text: str) -> list[str]:
+    argv = [opencode_bin()]
+    if args.run_mode:
+        argv.append("run")
+        if args.continue_:
+            argv.append("--continue")
+        if args.session:
+            argv += ["--session", args.session]
+        if args.model:
+            argv += ["--model", args.model]
+        if args.agent:
+            argv += ["--agent", args.agent]
+        if args.fork:
+            argv.append("--fork")
+        if args.auto:
+            argv.append("--auto")
+        argv.append(text)
+    else:
+        # Interactive TUI: text arrives pre-filled in the input prompt.
+        if args.continue_:
+            argv.append("--continue")
+        if args.session:
+            argv += ["--session", args.session]
+        if args.auto:
+            argv.append("--auto")
+        argv += ["--prompt", text]
+        argv.append(args.dir or str(Path.cwd()))
+    return argv
+
+
+def launch(args: argparse.Namespace, text: str) -> int:
+    argv = build_opencode_argv(args, text)
+    print("+ " + shlex.join(argv))
+    if args.dry_run:
+        return 0
+    if args.watch and args.run_mode:
+        return subprocess.run(argv).returncode  # loop back to watching
+    os.execvp(argv[0], argv)  # TUI owns the terminal; never returns
+    return 0  # pragma: no cover
+
+
+# ------------------------------------------------------------------- watch --
+def watch(args: argparse.Namespace) -> int:
+    """Detection mode: forward every new Superwhisper dictation."""
+    seen = latest_ts(history_items(limit=1))
+    print(f"Watching for new dictations (baseline ts={seen}). Ctrl-C stops.")
+    print("Tip: dictate anywhere with Superwhisper; it lands here automatically.")
+    try:
+        while True:
+            time.sleep(args.poll)
+            try:
+                items = history_items(limit=5)
+            except Exception as exc:
+                print(f"  (history poll failed: {exc})", file=sys.stderr)
+                continue
+            for item in sorted(items, key=item_ts):
+                ts = item_ts(item)
+                if ts > seen:
+                    seen = ts
+                    text = item_text(item)
+                    if text:
+                        print(f"\nNew dictation detected:\n  {text}")
+                        launch(args, text)
+                        if not args.run_mode:
+                            return 0  # exec'd into the TUI above
+    except KeyboardInterrupt:
+        print("\nStopped watching.")
+    return 0
+
+
+# -------------------------------------------------------------------- main --
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="dictate-opencode",
+        description="Dictate -> OpenCode input prompt (Superwhisper + opencode CLI).",
+    )
+    p.add_argument("--run", dest="run_mode", action="store_true",
+                   help='one-shot: opencode run "<text>" instead of TUI prefill')
+    p.add_argument("--watch", action="store_true",
+                   help="watch Superwhisper history and forward each new dictation")
+    p.add_argument("--type", dest="type_mode", action="store_true",
+                   help="type/paste the prompt instead of dictating")
+    p.add_argument("--text", help="use this text directly (no dictation)")
+    p.add_argument("--dir", help="directory for OpenCode (default: cwd)")
+    p.add_argument("--device", help="Superwhisper recording device name")
+    p.add_argument("--timeout", type=float, default=30.0,
+                   help="seconds to wait for transcription (default 30)")
+    p.add_argument("--poll", type=float, default=1.5,
+                   help="--watch history poll interval seconds (default 1.5)")
+    p.add_argument("--no-edit", action="store_true",
+                   help="skip the review/edit step")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the opencode command instead of launching it")
+    p.add_argument("-c", "--continue", dest="continue_", action="store_true",
+                   help="continue last OpenCode session")
+    p.add_argument("-s", "--session", help="OpenCode session id")
+    p.add_argument("-m", "--model", help="model for --run mode")
+    p.add_argument("--agent", help="agent for --run mode")
+    p.add_argument("--fork", action="store_true", help="--run: fork session")
+    p.add_argument("--auto", action="store_true", help="auto-approve in OpenCode")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    sys.stdout.reconfigure(line_buffering=True)
+    args = parse_args(argv)
+
+    if args.watch:
+        return watch(args)
+
+    def get_text() -> str | None:
+        if args.text is not None:
+            return args.text.strip() or None
+        if args.type_mode:
+            return type_text()
+        return dictate_once(args.device, args.timeout)
+
+    text = get_text()
+    if not text:
+        return 1
+    text = review(text, args.no_edit or args.dry_run,
+                  lambda: dictate_once(args.device, args.timeout)
+                  if not (args.text is not None or args.type_mode)
+                  else get_text())
+    if not text:
+        return 1
+    return launch(args, text)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
